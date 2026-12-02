@@ -1,0 +1,27 @@
+{
+  "name": "flashv",
+  "private": true,
+  "version": "0.1.0",
+  "description": "FlashV (秒贴) - 极速轻量的桌面剪贴板与随时复制效率工具",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "pinia": "^2.3.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0",
+    "@types/node": "^22.10.2",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "~5.7.2",
+    "unocss": "^65.3.0",
+    "vite": "^6.0.5",
+    "vue-tsc": "^2.2.0"
+  }
+}
