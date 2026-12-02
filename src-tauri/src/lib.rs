@@ -18,7 +18,9 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::config::AppConfig;
-use crate::ocr_engine::{check_paddle_models_ready, recognize_bgra, OcrOptions};
+use crate::ocr_engine::{
+    check_paddle_models_ready, merge_paragraph_lines, recognize_bgra, OcrOptions, RecognizeKind,
+};
 use crate::screen_capture::{capture_virtual_screen, CapturedScreen};
 
 /// 后端全局共享状态：配置、当前定格屏幕像素、便携数据目录与离线模型目录
@@ -47,6 +49,39 @@ pub struct ToastPayload {
     pub title: String,
     pub preview: String,
     pub duration_ms: u32,
+    /// 若识别结果包含有效网址，供前端展示“打开链接”直达按钮
+    pub url: Option<String>,
+    /// 若为随手吸色结果，供前端展示真实色块徽章
+    pub color_hex: Option<String>,
+}
+
+/// 从识别文本中提取首个有效的 http/https 链接，自动剥离末尾常见标点
+fn extract_first_url(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let start = lower
+        .find("https://")
+        .or_else(|| lower.find("http://"))?;
+
+    let slice = &text[start..];
+    let mut end = slice.len();
+    for (idx, ch) in slice.char_indices() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '<' | '>' | '`' | '，' | '。' | '；' | '！' | '？' | '）' | '】' | '》'
+            )
+        {
+            end = idx;
+            break;
+        }
+    }
+
+    let cleaned = slice[..end].trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ')' | ']' | '}'));
+    if cleaned.len() > 10 {
+        Some(cleaned.to_string())
+    } else {
+        None
+    }
 }
 
 /// 获取本地便携数据存储目录（优先位于程序所在盘符 data 目录，不占 C 盘）
@@ -111,7 +146,14 @@ fn resolve_models_dir(app: &AppHandle, data_dir: &PathBuf) -> PathBuf {
 }
 
 /// 根据用户偏好配置定位并弹出轻提示浮窗
-fn show_toast(app: &AppHandle, success: bool, title: &str, preview: &str) {
+fn show_toast(
+    app: &AppHandle,
+    success: bool,
+    title: &str,
+    preview: &str,
+    url: Option<String>,
+    color_hex: Option<String>,
+) {
     let (position, duration_ms) = app
         .try_state::<CaptureState>()
         .and_then(|s| {
@@ -163,6 +205,8 @@ fn show_toast(app: &AppHandle, success: bool, title: &str, preview: &str) {
             title: title.to_string(),
             preview: preview.to_string(),
             duration_ms,
+            url,
+            color_hex,
         },
     );
 }
@@ -201,14 +245,14 @@ fn trigger_screen_capture(app: &AppHandle) {
     let captured = match capture_virtual_screen() {
         Ok(c) => c,
         Err(err) => {
-            show_toast(app, false, "截屏失败", &err);
+            show_toast(app, false, "截屏失败", &err, None, None);
             return;
         }
     };
 
     let preview_path = state.data_dir.join("freeze.bmp");
     if let Err(err) = captured.save_preview_bmp(&preview_path) {
-        show_toast(app, false, "生成定格预览失败", &err);
+        show_toast(app, false, "生成定格预览失败", &err, None, None);
         return;
     }
 
@@ -242,7 +286,7 @@ fn trigger_screen_capture(app: &AppHandle) {
     );
 }
 
-/// 框选结束后调用：裁剪物理区域 → 按用户配置执行离线 OCR → 自动写入系统剪贴板
+/// 框选结束后调用：裁剪物理区域 → 优先二维码/三引擎 OCR → 可选合并段落换行 → 自动写入系统剪贴板
 #[tauri::command]
 fn recognize_and_copy(
     app: AppHandle,
@@ -251,6 +295,7 @@ fn recognize_and_copy(
     y: u32,
     width: u32,
     height: u32,
+    merge_lines: Option<bool>,
 ) -> Result<String, String> {
     if let Some(overlay_win) = app.get_webview_window("overlay") {
         let _ = overlay_win.hide();
@@ -266,52 +311,129 @@ fn recognize_and_copy(
             .ok_or_else(|| "当前没有待识别的定格屏幕画面".to_string())?
     };
 
-    let ocr_opts = {
+    let (ocr_opts, cfg_merge_lines) = {
         let cfg = state
             .config
             .lock()
             .map_err(|_| "读取配置锁失败".to_string())?;
-        OcrOptions {
-            engine: cfg.ocr_engine.clone(),
-            language: cfg.ocr_language.clone(),
-            clean_chinese_spaces: cfg.clean_chinese_spaces,
-            enhance_small_text: cfg.enhance_small_text,
-            vlm_base_url: cfg.vlm_base_url.clone(),
-            vlm_api_key: cfg.vlm_api_key.clone(),
-            vlm_model: cfg.vlm_model.clone(),
-            models_dir: state.models_dir.clone(),
-        }
+        (
+            OcrOptions {
+                engine: cfg.ocr_engine.clone(),
+                language: cfg.ocr_language.clone(),
+                clean_chinese_spaces: cfg.clean_chinese_spaces,
+                enhance_small_text: cfg.enhance_small_text,
+                vlm_base_url: cfg.vlm_base_url.clone(),
+                vlm_api_key: cfg.vlm_api_key.clone(),
+                vlm_model: cfg.vlm_model.clone(),
+                models_dir: state.models_dir.clone(),
+            },
+            cfg.merge_line_breaks,
+        )
     };
 
     let (crop_w, crop_h, crop_bgra) = match captured.crop_bgra(x, y, width, height) {
         Ok(res) => res,
         Err(err) => {
-            show_toast(&app, false, "选区无效", &err);
+            show_toast(&app, false, "选区无效", &err, None, None);
             return Err(err);
         }
     };
 
-    let text = match recognize_bgra(crop_w, crop_h, &crop_bgra, &ocr_opts) {
-        Ok(t) => t,
+    let mut outcome = match recognize_bgra(crop_w, crop_h, &crop_bgra, &ocr_opts) {
+        Ok(res) => res,
         Err(err) => {
-            show_toast(&app, false, "识别失败", &err);
+            show_toast(&app, false, "识别失败", &err, None, None);
             return Err(err);
         }
     };
 
-    if text.trim().is_empty() {
-        show_toast(&app, false, "未识别到文字", "所选区域内没有清晰可识别的文本");
+    if outcome.text.trim().is_empty() {
+        show_toast(
+            &app,
+            false,
+            "未识别到内容",
+            "所选区域内没有清晰可识别的文字或二维码",
+            None,
+            None,
+        );
         return Ok(String::new());
     }
 
+    // 仅对普通文本按“全局设置或按住 Shift 临时触发”执行智能合并段落换行
+    let should_merge = outcome.kind == RecognizeKind::Text
+        && (cfg_merge_lines || merge_lines.unwrap_or(false));
+    if should_merge {
+        outcome.text = merge_paragraph_lines(&outcome.text);
+    }
+
     let ctx = ClipboardContext::new().map_err(|e| format!("打开系统剪贴板失败: {e}"))?;
-    ctx.set_text(text.clone())
+    ctx.set_text(outcome.text.clone())
         .map_err(|e| format!("写入系统剪贴板失败: {e}"))?;
 
-    let preview: String = text.replace(['\r', '\n'], " ").chars().take(100).collect();
-    show_toast(&app, true, "已复制到剪贴板", &preview);
+    let detected_url = extract_first_url(&outcome.text);
+    let toast_title = match outcome.kind {
+        RecognizeKind::QrCode => "已解析二维码并复制",
+        RecognizeKind::Text if should_merge => "已合并换行并复制",
+        RecognizeKind::Text => "已复制到剪贴板",
+    };
 
-    Ok(text)
+    let preview: String = outcome
+        .text
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .take(100)
+        .collect();
+    show_toast(&app, true, toast_title, &preview, detected_url, None);
+
+    Ok(outcome.text)
+}
+
+/// 随手吸色命令：将吸取的颜色值写入剪贴板并展示带真实色块的轻提示
+#[tauri::command]
+fn copy_color_hex(
+    app: AppHandle,
+    state: State<'_, CaptureState>,
+    color_text: String,
+    hex_preview: String,
+) -> Result<(), String> {
+    if let Some(overlay_win) = app.get_webview_window("overlay") {
+        let _ = overlay_win.hide();
+    }
+    if let Ok(mut guard) = state.screen.lock() {
+        *guard = None;
+    }
+
+    let ctx = ClipboardContext::new().map_err(|e| format!("打开系统剪贴板失败: {e}"))?;
+    ctx.set_text(color_text.clone())
+        .map_err(|e| format!("写入色值至剪贴板失败: {e}"))?;
+
+    show_toast(
+        &app,
+        true,
+        "已复制屏幕颜色值",
+        &color_text,
+        None,
+        Some(hex_preview),
+    );
+    Ok(())
+}
+
+/// 使用系统默认浏览器安全打开外部 http/https 链接
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("仅允许打开 http:// 或 https:// 协议的安全链接".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("唤起默认浏览器失败: {e}"))?;
+    }
+    Ok(())
 }
 
 /// 取消本次框选并释放临时内存
@@ -544,13 +666,17 @@ pub fn run() {
                 &app_handle,
                 true,
                 "FlashV 已在后台就绪",
-                &format!("随时按 {shortcut_str} 框选复制文字 · 右键托盘图标可打开偏好设置"),
+                &format!("随时按 {shortcut_str} 框选复制文字/二维码或按 C 吸色 · 右键托盘可打开设置"),
+                None,
+                None,
             );
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             recognize_and_copy,
+            copy_color_hex,
+            open_external_url,
             cancel_capture,
             hide_toast,
             get_settings,

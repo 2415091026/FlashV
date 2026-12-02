@@ -10,6 +10,7 @@ interface AppConfig {
   ocrLanguage: 'zh-Hans-CN' | 'en-US' | 'auto'
   cleanChineseSpaces: boolean
   enhanceSmallText: boolean
+  mergeLineBreaks: boolean
   vlmBaseUrl: string
   vlmApiKey: string
   vlmModel: string
@@ -23,6 +24,7 @@ const config = ref<AppConfig>({
   ocrLanguage: 'zh-Hans-CN',
   cleanChineseSpaces: true,
   enhanceSmallText: true,
+  mergeLineBreaks: false,
   vlmBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
   vlmApiKey: '',
   vlmModel: 'qwen-vl-ocr-latest',
@@ -368,6 +370,22 @@ onMounted(() => {
               </div>
             </div>
           </div>
+        </div>
+        <div class="h-px bg-white/6" />
+
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <div class="text-xs font-medium text-zinc-100">自动合并段落强制换行</div>
+            <div class="text-11px text-zinc-500 mt-0.5">专治 PDF 分栏与小程序窄窗折行（未开时按住 Shift 松手亦可临时触发）</div>
+          </div>
+          <button
+            type="button"
+            class="w-10 h-5.5 rounded-full p-0.5 transition-colors border-0 cursor-pointer flex items-center shrink-0"
+            :class="config.mergeLineBreaks ? 'bg-sky-500 justify-end' : 'bg-zinc-700 justify-start'"
+            @click="config.mergeLineBreaks = !config.mergeLineBreaks"
+          >
+            <span class="w-4.5 h-4.5 rounded-full bg-white shadow-sm block" />
+          </button>
         </div>
       </div>
 

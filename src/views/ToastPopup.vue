@@ -8,6 +8,8 @@ interface ToastPayload {
   title: string
   preview: string
   durationMs?: number
+  url?: string | null
+  colorHex?: string | null
 }
 
 // 默认停留时长与渐出过渡时长（毫秒）
@@ -17,6 +19,8 @@ const FADE_OUT_MS = 360
 const success = ref<boolean>(true)
 const title = ref<string>('FlashV 已就绪')
 const preview = ref<string>('-')
+const detectedUrl = ref<string | null>(null)
+const colorHex = ref<string | null>(null)
 // 控制卡片渐入渐出状态
 const isVisible = ref<boolean>(false)
 // 进度条剩余比例（1 -> 0），与实际消失倒计时共用同一数据源
@@ -52,6 +56,19 @@ const startFadeOut = (): void => {
   }, FADE_OUT_MS + 20)
 }
 
+// 点击“打开链接”按钮直达默认浏览器并关闭提示
+const handleOpenUrl = async (): Promise<void> => {
+  const target = detectedUrl.value
+  if (!target) return
+  try {
+    await invoke('open_external_url', { url: target })
+  } catch (error) {
+    console.error('打开外部链接失败:', error)
+  } finally {
+    startFadeOut()
+  }
+}
+
 // 单一数据源驱动：60fps 精确扣减剩余时间并同步进度条，归零瞬间平滑渐出
 const tickCountdown = (now: number): void => {
   if (lastFrameTime === 0) {
@@ -61,7 +78,6 @@ const tickCountdown = (now: number): void => {
   const delta = now - lastFrameTime
   lastFrameTime = now
 
-  // 仅在未悬停时扣减剩余时长；悬停时原地冻结进度条
   if (!isHovered.value) {
     remainingMs = Math.max(0, remainingMs - delta)
     progressRatio.value = totalDurationMs > 0 ? remainingMs / totalDurationMs : 0
@@ -76,12 +92,10 @@ const tickCountdown = (now: number): void => {
   rafId = requestAnimationFrame(tickCountdown)
 }
 
-// 鼠标移入原地冻结倒计时
 const handleMouseEnter = (): void => {
   isHovered.value = true
 }
 
-// 鼠标移出从当前暂停进度无缝续跑
 const handleMouseLeave = (): void => {
   isHovered.value = false
   lastFrameTime = performance.now()
@@ -95,13 +109,14 @@ onMounted(async () => {
     success.value = event.payload.success
     title.value = event.payload.title || '-'
     preview.value = event.payload.preview?.trim() || '-'
+    detectedUrl.value = event.payload.url || null
+    colorHex.value = event.payload.colorHex || null
 
     totalDurationMs = Math.max(1000, event.payload.durationMs || DEFAULT_STAY_MS)
     remainingMs = totalDurationMs
     progressRatio.value = 1
     lastFrameTime = 0
 
-    // 先重置隐藏态，下一帧启动渐入过渡与精确倒计时循环
     isVisible.value = false
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
@@ -136,8 +151,14 @@ onBeforeUnmount(() => {
       @mouseenter="handleMouseEnter"
       @mouseleave="handleMouseLeave"
     >
-      <!-- 左侧发光状态徽章 -->
+      <!-- 左侧徽章：吸色模式展示真实颜色块，常规模式展示发光状态图标 -->
       <div
+        v-if="colorHex"
+        class="w-10 h-10 rounded-xl shrink-0 ring-2 ring-white/25 shadow-md"
+        :style="{ backgroundColor: colorHex }"
+      />
+      <div
+        v-else
         class="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
         :class="
           success
@@ -172,14 +193,24 @@ onBeforeUnmount(() => {
         </svg>
       </div>
 
-      <!-- 右侧标题与两行文本预览 -->
+      <!-- 右侧标题、直达链接按钮与两行文本预览 -->
       <div class="flex-1 min-w-0">
         <div class="flex items-center justify-between gap-2">
           <span class="text-13px font-semibold tracking-wide text-white truncate">
             {{ title }}
           </span>
+
+          <!-- 检测到网址时展示一键直达浏览器按钮 -->
+          <button
+            v-if="detectedUrl"
+            type="button"
+            class="px-2 py-0.5 text-11px font-medium rounded-md bg-sky-500/25 hover:bg-sky-500/40 text-sky-300 border border-sky-400/40 transition-colors cursor-pointer shrink-0"
+            @click.stop="handleOpenUrl"
+          >
+            打开链接 ↗
+          </button>
           <span
-            v-if="success"
+            v-else-if="success"
             class="text-10px font-mono px-1.5 py-0.5 rounded-md bg-white/10 text-zinc-300 border border-white/10 shrink-0"
           >
             Ctrl + V
@@ -191,7 +222,7 @@ onBeforeUnmount(() => {
         </p>
       </div>
 
-      <!-- 底部流光倒计时进度条（由同一剩余时长精确驱动） -->
+      <!-- 底部流光倒计时进度条 -->
       <div class="absolute left-0 right-0 bottom-0 h-2px bg-white/6">
         <div
           class="h-full origin-left will-change-transform"

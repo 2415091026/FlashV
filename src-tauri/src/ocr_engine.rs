@@ -17,6 +17,20 @@ const REC_MODEL_NAME: &str = "ch_PP-OCRv4_rec_infer.onnx";
 /// 全局缓存的本地 PaddleOCR 引擎实例（懒加载，常驻内存避免重复加载模型）
 static PADDLE_ENGINE: OnceLock<Mutex<Option<OcrLite>>> = OnceLock::new();
 
+/// 识别结果类型：二维码或普通文字
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecognizeKind {
+    QrCode,
+    Text,
+}
+
+/// 统一识别输出结构
+#[derive(Debug, Clone)]
+pub struct RecognizeOutcome {
+    pub kind: RecognizeKind,
+    pub text: String,
+}
+
 /// 三引擎统一 OCR 配置参数
 #[derive(Debug, Clone)]
 pub struct OcrOptions {
@@ -55,6 +69,58 @@ fn is_cjk_or_cn_punct(ch: char) -> bool {
             | '\u{3000}'..='\u{303F}'
             | '\u{FF00}'..='\u{FFEF}'
     )
+}
+
+/// 智能合并段落强制换行（专治 PDF 分栏与微信小程序窄窗口折行）：
+/// 保留明确句末标点与列表项的分段，其余折行按中英文规则平滑拼接
+pub fn merge_paragraph_lines(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if lines.len() <= 1 {
+        return lines.join("");
+    }
+
+    let mut merged = String::with_capacity(text.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == 0 {
+            merged.push_str(line);
+            continue;
+        }
+
+        let prev_last = merged.chars().last();
+        let next_first = line.chars().next();
+
+        // 上一行以明确句末标点结尾，或下一行像列表项开头，保留自然段换行
+        let is_sentence_end = matches!(
+            prev_last,
+            Some('。' | '！' | '？' | '；' | '：' | '.' | '!' | '?' | ';' | ':')
+        );
+        let is_list_start = line.starts_with("- ")
+            || line.starts_with("* ")
+            || line.starts_with("•")
+            || line.starts_with("· ");
+
+        if is_sentence_end || is_list_start {
+            merged.push_str("\r\n");
+            merged.push_str(line);
+        } else {
+            // 若衔接处两端均为 ASCII 字母/数字，补一个空格防止英文单词粘连
+            let need_space = matches!(
+                (prev_last, next_first),
+                (Some(p), Some(n)) if p.is_ascii_alphanumeric() && n.is_ascii_alphanumeric()
+            );
+            if need_space {
+                merged.push(' ');
+            }
+            merged.push_str(line);
+        }
+    }
+
+    merged
 }
 
 /// 智能清洗 Windows OCR 输出文本：
@@ -523,43 +589,95 @@ fn recognize_with_windows(
     Ok(String::new())
 }
 
-/// 三引擎统一调度入口
+/// 尝试从灰度图像中解码二维码（支持多码并行提取）
+fn decode_qr_from_gray(gray: &image::GrayImage) -> Option<String> {
+    let mut prepared = rqrr::PreparedImage::prepare(gray.clone());
+    let grids = prepared.detect_grids();
+    let mut results = Vec::new();
+
+    for grid in grids {
+        if let Ok((_meta, content)) = grid.decode() {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                results.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if results.is_empty() {
+        None
+    } else {
+        Some(results.join("\r\n"))
+    }
+}
+
+/// 离线二维码检测入口：自动补齐四周静区留白（Quiet Zone），并兼容深色反色二维码
+pub fn try_decode_qr(raw_img: &RgbaImage) -> Option<String> {
+    // 补齐 24px 同色静区，防止用户框选太紧切掉二维码白边导致无法定位
+    let padded = add_border_padding(raw_img, 24);
+    let gray = DynamicImage::ImageRgba8(padded).to_luma8();
+
+    if let Some(decoded) = decode_qr_from_gray(&gray) {
+        return Some(decoded);
+    }
+
+    // 针对深色背景上的反色白色二维码，反色后再尝试一次
+    let mut inverted = gray;
+    image::imageops::colorops::invert(&mut inverted);
+    decode_qr_from_gray(&inverted)
+}
+
+/// 三引擎统一调度入口（优先极速检测二维码，未命中再走 OCR 文字识别）
 pub fn recognize_bgra(
     width: u32,
     height: u32,
     bgra: &[u8],
     options: &OcrOptions,
-) -> Result<String, String> {
+) -> Result<RecognizeOutcome, String> {
     let raw_img = bgra_to_rgba_image(width, height, bgra)?;
 
-    match options.engine.as_str() {
-        "vlm" => recognize_with_vlm(&raw_img, options),
+    // 1. 优先极速离线检测二维码（耗时约 1~5ms，命中即直接返回）
+    if let Some(qr_text) = try_decode_qr(&raw_img) {
+        return Ok(RecognizeOutcome {
+            kind: RecognizeKind::QrCode,
+            text: qr_text,
+        });
+    }
+
+    // 2. 非二维码区域，按用户配置路由至三引擎 OCR 文字提取
+    let text = match options.engine.as_str() {
+        "vlm" => recognize_with_vlm(&raw_img, options)?,
         "windows" => {
             #[cfg(windows)]
             {
-                recognize_with_windows(width, height, bgra, &raw_img, options)
+                recognize_with_windows(width, height, bgra, &raw_img, options)?
             }
             #[cfg(not(windows))]
             {
-                Err("当前平台不支持 Windows 原生 OCR".to_string())
+                return Err("当前平台不支持 Windows 原生 OCR".to_string());
             }
         }
         // 默认优先使用本地离线高精度 PaddleOCR，若模型缺失则平滑回退 Windows 原生 OCR
         _ => match recognize_with_paddle(&raw_img, &options.models_dir) {
-            Ok(text) => Ok(text),
+            Ok(text) => text,
             Err(paddle_err) => {
                 eprintln!("PaddleOCR 调用失败，自动回退至 Windows 原生 OCR: {paddle_err}");
                 #[cfg(windows)]
                 {
-                    recognize_with_windows(width, height, bgra, &raw_img, options)
+                    recognize_with_windows(width, height, bgra, &raw_img, options)?
                 }
                 #[cfg(not(windows))]
                 {
-                    Err(paddle_err)
+                    return Err(paddle_err);
                 }
             }
         },
-    }
+    };
+
+    Ok(RecognizeOutcome {
+        kind: RecognizeKind::Text,
+        text,
+    })
 }
 
 #[cfg(test)]
@@ -591,5 +709,15 @@ mod tests {
         let inverted = enhance_grayscale_contrast(&img, true);
         assert_eq!(inverted.get_pixel(0, 0)[0], 255);
         assert_eq!(inverted.get_pixel(1, 0)[0], 0);
+    }
+
+    #[test]
+    fn test_merge_paragraph_lines() {
+        let raw = "微信小程序窗口\n很窄导致一句话\n被强行折行。\nHello\nWorld\n- 列表第一项";
+        let merged = merge_paragraph_lines(raw);
+        assert_eq!(
+            merged,
+            "微信小程序窗口很窄导致一句话被强行折行。\r\nHello World\r\n- 列表第一项"
+        );
     }
 }

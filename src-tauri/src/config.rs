@@ -30,6 +30,9 @@ pub struct AppConfig {
     pub clean_chinese_spaces: bool,
     /// 是否开启小字放大 + 对比度/反色多策略自适应增强
     pub enhance_small_text: bool,
+    /// 是否自动合并非句末强制换行（专治 PDF 与微信小程序窄窗折行）
+    #[serde(default)]
+    pub merge_line_breaks: bool,
     /// 云端视觉大模型 OpenAI 兼容接口地址
     #[serde(default = "default_vlm_base_url")]
     pub vlm_base_url: String,
@@ -53,6 +56,7 @@ impl Default for AppConfig {
             ocr_language: "zh-Hans-CN".to_string(),
             clean_chinese_spaces: true,
             enhance_small_text: true,
+            merge_line_breaks: false,
             vlm_base_url: default_vlm_base_url(),
             vlm_api_key: String::new(),
             vlm_model: default_vlm_model(),

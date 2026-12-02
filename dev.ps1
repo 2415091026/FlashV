@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 
 $projectRoot = $PSScriptRoot
 $workspaceRoot = Split-Path -Path $projectRoot -Parent
