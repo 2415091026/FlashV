@@ -753,9 +753,10 @@ fn setup_system_tray(app: &AppHandle, shortcut_label: &str) -> Result<(), Box<dy
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // 开机自启时附加 --silent 参数静默进托盘，手动双击打开则立即展示主界面
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--silent"]),
         ))
         // 单实例锁：重复启动时打开偏好设置窗口方便查看运行状态
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -818,14 +819,11 @@ pub fn run() {
 
             setup_system_tray(&app_handle, &shortcut_str)?;
 
-            show_toast(
-                &app_handle,
-                true,
-                "FlashV 已在后台就绪",
-                &format!("随时按 {shortcut_str} 框选复制文字/二维码或按 C 吸色 · 右键托盘可打开设置"),
-                None,
-                None,
-            );
+            // 手动双击图标启动时立即显示主界面；开机自启携带 --silent 参数则静默驻留托盘
+            let is_silent_launch = env::args().any(|arg| arg == "--silent");
+            if !is_silent_launch {
+                open_settings_window(&app_handle);
+            }
 
             Ok(())
         })
