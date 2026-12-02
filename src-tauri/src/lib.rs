@@ -15,13 +15,13 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::config::AppConfig;
 use crate::ocr_engine::{
     check_paddle_models_ready, merge_paragraph_lines, recognize_bgra, OcrOptions, RecognizeKind,
 };
-use crate::screen_capture::{capture_virtual_screen, CapturedScreen};
+use crate::screen_capture::{capture_virtual_screen, CapturedScreen, SamplePatch};
 
 /// 后端全局共享状态：配置、当前定格屏幕像素、便携数据目录与离线模型目录
 pub struct CaptureState {
@@ -53,6 +53,16 @@ pub struct ToastPayload {
     pub url: Option<String>,
     /// 若为随手吸色结果，供前端展示真实色块徽章
     pub color_hex: Option<String>,
+    /// 提示弹窗主题标识
+    pub theme: String,
+    /// 自定义背景图绝对路径
+    pub bg_image: Option<String>,
+    /// 自定义背景图蒙层浓度（0 ~ 85）
+    pub bg_overlay: u8,
+    /// 自定义背景图文字颜色模式："light" | "dark"
+    pub text_mode: String,
+    /// 时间戳版本号，防止更换背景图时 WebView 缓存旧图
+    pub bg_version: u128,
 }
 
 /// 从识别文本中提取首个有效的 http/https 链接，自动剥离末尾常见标点
@@ -145,27 +155,18 @@ fn resolve_models_dir(app: &AppHandle, data_dir: &PathBuf) -> PathBuf {
         .unwrap_or_else(|| data_dir.join("models"))
 }
 
-/// 根据用户偏好配置定位并弹出轻提示浮窗
-fn show_toast(
+/// 使用指定配置参数定位并弹出轻提示浮窗（同时服务于真实提示与设置页实时预览）
+fn show_toast_with_config(
     app: &AppHandle,
+    cfg: &AppConfig,
     success: bool,
     title: &str,
     preview: &str,
     url: Option<String>,
     color_hex: Option<String>,
+    ignore_none_mode: bool,
 ) {
-    let (position, duration_ms) = app
-        .try_state::<CaptureState>()
-        .and_then(|s| {
-            s.config
-                .lock()
-                .ok()
-                .map(|c| (c.toast_position.clone(), c.toast_duration_ms))
-        })
-        .unwrap_or_else(|| ("center".to_string(), 3200));
-
-    // 用户选择静默模式且操作成功时不弹窗打扰
-    if position == "none" && success {
+    if cfg.toast_position == "none" && success && !ignore_none_mode {
         return;
     }
 
@@ -183,7 +184,7 @@ fn show_toast(
             .map(|s| (s.width as i32, s.height as i32))
             .unwrap_or((420, 128));
 
-        let (x, y) = if position == "bottom-right" {
+        let (x, y) = if cfg.toast_position == "bottom-right" {
             (
                 (screen_w - win_size.0 - 24).max(16),
                 (screen_h - win_size.1 - 64).max(16),
@@ -197,18 +198,54 @@ fn show_toast(
         let _ = toast_win.set_position(PhysicalPosition::new(x, y));
     }
 
+    let bg_image = if cfg.toast_bg_image.trim().is_empty() {
+        None
+    } else {
+        Some(cfg.toast_bg_image.clone())
+    };
+    let bg_version = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
     let _ = toast_win.show();
+    // 提示框显示期间临时注册全局 Esc 热键，实现无焦点状态下一键快速关闭
+    let esc_shortcut = Shortcut::new(None, Code::Escape);
+    let _ = app.global_shortcut().register(esc_shortcut);
+
     let _ = toast_win.emit(
         "toast-show",
         ToastPayload {
             success,
             title: title.to_string(),
             preview: preview.to_string(),
-            duration_ms,
+            duration_ms: cfg.toast_duration_ms,
             url,
             color_hex,
+            theme: cfg.toast_theme.clone(),
+            bg_image,
+            bg_overlay: cfg.toast_bg_overlay,
+            text_mode: cfg.toast_text_mode.clone(),
+            bg_version,
         },
     );
+}
+
+/// 根据当前持久化偏好配置弹出轻提示浮窗
+fn show_toast(
+    app: &AppHandle,
+    success: bool,
+    title: &str,
+    preview: &str,
+    url: Option<String>,
+    color_hex: Option<String>,
+) {
+    let cfg = app
+        .try_state::<CaptureState>()
+        .and_then(|s| s.config.lock().ok().map(|c| c.clone()))
+        .unwrap_or_default();
+
+    show_toast_with_config(app, &cfg, success, title, preview, url, color_hex, false);
 }
 
 /// 显示并聚焦独立偏好设置窗口
@@ -236,10 +273,13 @@ fn trigger_screen_capture(app: &AppHandle) {
         return;
     }
 
-    // 隐藏可能残留的提示窗与设置窗，避免遮挡目标内容
+    // 隐藏可能残留的提示窗与设置窗，并释放临时 Esc 热键避免干扰框选窗口
     if let Some(toast_win) = app.get_webview_window("toast") {
         let _ = toast_win.hide();
     }
+    let _ = app
+        .global_shortcut()
+        .unregister(Shortcut::new(None, Code::Escape));
 
     let state = app.state::<CaptureState>();
     let captured = match capture_virtual_screen() {
@@ -447,9 +487,30 @@ fn cancel_capture(app: AppHandle, state: State<'_, CaptureState>) {
     }
 }
 
-/// 隐藏提示浮窗
+/// 实时采样当前定格画面鼠标位置周边的精确像素与色值（彻底绕开前端 Canvas 跨域限制）
+#[tauri::command]
+fn sample_screen_patch(
+    state: State<'_, CaptureState>,
+    x: u32,
+    y: u32,
+    radius: Option<u32>,
+) -> Result<SamplePatch, String> {
+    let guard = state
+        .screen
+        .lock()
+        .map_err(|_| "获取截屏状态锁失败".to_string())?;
+    let screen = guard
+        .as_ref()
+        .ok_or_else(|| "当前没有定格画面可供吸色".to_string())?;
+    screen.sample_patch(x, y, radius.unwrap_or(5).clamp(1, 10))
+}
+
+/// 隐藏提示浮窗并立即释放临时 Esc 全局快捷键
 #[tauri::command]
 fn hide_toast(app: AppHandle) {
+    let _ = app
+        .global_shortcut()
+        .unregister(Shortcut::new(None, Code::Escape));
     if let Some(toast_win) = app.get_webview_window("toast") {
         let _ = toast_win.hide();
     }
@@ -548,6 +609,90 @@ fn trigger_capture_now(app: AppHandle) {
     trigger_screen_capture(&app);
 }
 
+/// 保存用户上传的自定义提示背景图（支持 PNG/JPG/WebP 自动压缩优化与 GIF 动图原样保留）
+#[tauri::command]
+fn save_toast_bg_image(
+    state: State<'_, CaptureState>,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("上传的图片文件为空".to_string());
+    }
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err("图片大小不能超过 8 MB".to_string());
+    }
+
+    let ext = std::path::Path::new(&file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        return Err("仅支持 PNG、JPG、WebP 或 GIF 格式图片".to_string());
+    }
+
+    fs::create_dir_all(&state.data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+
+    // 清理旧的自定义背景文件，防止多扩展名残留
+    for old_ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+        let _ = fs::remove_file(state.data_dir.join(format!("toast_bg.{old_ext}")));
+    }
+
+    let dest_path = if ext == "gif" {
+        let path = state.data_dir.join("toast_bg.gif");
+        fs::write(&path, &bytes).map_err(|e| format!("保存 GIF 背景图失败: {e}"))?;
+        path
+    } else {
+        // 对超宽静态壁纸做等比瘦身（宽度上限 840px），确保弹窗零延迟渲染
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| format!("解析上传图片失败，请确认图片文件完整: {e}"))?;
+        let final_img = if img.width() > 840 {
+            let new_h = ((img.height() as f64) * (840.0 / img.width() as f64)).round() as u32;
+            img.resize(840, new_h.max(1), image::imageops::FilterType::Lanczos3)
+        } else {
+            img
+        };
+        let path = state.data_dir.join("toast_bg.png");
+        final_img
+            .save(&path)
+            .map_err(|e| format!("保存压缩背景图失败: {e}"))?;
+        path
+    };
+
+    Ok(dest_path.to_string_lossy().to_string())
+}
+
+/// 清除用户上传的自定义提示背景图
+#[tauri::command]
+fn remove_toast_bg_image(state: State<'_, CaptureState>) -> Result<(), String> {
+    for old_ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+        let _ = fs::remove_file(state.data_dir.join(format!("toast_bg.{old_ext}")));
+    }
+    if let Ok(mut cfg) = state.config.lock() {
+        cfg.toast_bg_image.clear();
+        let _ = cfg.save(&state.data_dir);
+    }
+    Ok(())
+}
+
+/// 设置页一键预览当前提示弹窗主题效果（支持未保存的草稿即时预览）
+#[tauri::command]
+fn preview_toast(app: AppHandle, mut draft_config: AppConfig) {
+    draft_config.sanitize();
+    show_toast_with_config(
+        &app,
+        &draft_config,
+        true,
+        "已复制到剪贴板（主题预览）",
+        "FlashV 秒取 · 这是一条用于预览当前主题、背景蒙层与停留时长的效果提示",
+        None,
+        None,
+        true,
+    );
+}
+
 /// 查询本地离线 PP-OCRv4 模型是否已就绪
 #[tauri::command]
 fn get_paddle_models_status(state: State<'_, CaptureState>) -> bool {
@@ -616,13 +761,24 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             open_settings_window(app);
         }))
-        // 全局快捷键插件：动态触发取词会话
+        // 全局快捷键插件：区分临时 Esc（快速关闭提示窗）与常规取词热键
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        trigger_screen_capture(app);
+                .with_handler(|app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
                     }
+                    let esc_shortcut = Shortcut::new(None, Code::Escape);
+                    if shortcut == &esc_shortcut {
+                        let _ = app.global_shortcut().unregister(esc_shortcut);
+                        if let Some(toast_win) = app.get_webview_window("toast") {
+                            if toast_win.is_visible().unwrap_or(false) {
+                                let _ = toast_win.emit("toast-dismiss", ());
+                            }
+                        }
+                        return;
+                    }
+                    trigger_screen_capture(app);
                 })
                 .build(),
         )
@@ -675,6 +831,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             recognize_and_copy,
+            sample_screen_patch,
             copy_color_hex,
             open_external_url,
             cancel_capture,
@@ -685,6 +842,9 @@ pub fn run() {
             set_autostart_enabled,
             trigger_capture_now,
             get_paddle_models_status,
+            save_toast_bg_image,
+            remove_toast_bg_image,
+            preview_toast,
             open_data_dir,
         ])
         .run(tauri::generate_context!())

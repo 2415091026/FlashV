@@ -10,17 +10,18 @@ interface CaptureReadyPayload {
   timestamp: number
 }
 
+interface SamplePatchPayload {
+  hex: string
+  rgb: string
+  size: number
+  pixels: number[]
+}
+
 // 定格背景图 URL 与物理分辨率
 const bgImageUrl = ref<string>('')
 const captureWidth = ref<number>(0)
 const captureHeight = ref<number>(0)
-const bgImgRef = ref<HTMLImageElement | null>(null)
 const magnifierCanvasRef = ref<HTMLCanvasElement | null>(null)
-
-// 离屏像素缓存画布，用于零延迟实时读取鼠标下精确 RGB 色值
-let offscreenCanvas: HTMLCanvasElement | null = null
-let offscreenCtx: CanvasRenderingContext2D | null = null
-const pixelCanvasReady = ref<boolean>(false)
 
 // 框选起止点（CSS 逻辑坐标）
 const isSelecting = ref<boolean>(false)
@@ -33,9 +34,12 @@ const currentY = ref<number>(0)
 const pointerVisible = ref<boolean>(false)
 const pointerX = ref<number>(0)
 const pointerY = ref<number>(0)
-const hoveredHex = ref<string>('#000000')
-const hoveredRgb = ref<string>('rgb(0, 0, 0)')
+const hoveredHex = ref<string>('')
+const hoveredRgb = ref<string>('')
 
+// 后端采样并发节流控制，保证高速移动鼠标时不堆积 IPC 请求
+let samplingInFlight = false
+let pendingSamplePoint: { x: number; y: number } | null = null
 let unlistenCapture: UnlistenFn | null = null
 
 // 计算当前选区矩形（CSS 像素）
@@ -58,6 +62,17 @@ const getScale = (): { scaleX: number; scaleY: number } => {
       ? captureHeight.value / window.innerHeight
       : window.devicePixelRatio || 1
   return { scaleX, scaleY }
+}
+
+// 将前端鼠标 CSS 坐标换算为后端原始截屏的物理像素坐标
+const toPhysicalPoint = (clientX: number, clientY: number): { x: number; y: number } => {
+  const { scaleX, scaleY } = getScale()
+  const maxX = Math.max(0, captureWidth.value - 1)
+  const maxY = Math.max(0, captureHeight.value - 1)
+  return {
+    x: Math.min(maxX, Math.max(0, Math.round(clientX * scaleX))),
+    y: Math.min(maxY, Math.max(0, Math.round(clientY * scaleY))),
+  }
 }
 
 // 计算物理像素选区坐标（兼容任意系统高 DPI 缩放）
@@ -87,87 +102,91 @@ const magnifierStyle = computed(() => {
   return { left: `${left}px`, top: `${top}px` }
 })
 
-// 背景定格图加载完成后绘制到离屏 Canvas，供像素级吸色与放大镜实时读取
-const handleImageLoaded = (): void => {
-  const img = bgImgRef.value
-  if (!img || !img.naturalWidth || !img.naturalHeight) return
-
-  if (!offscreenCanvas) {
-    offscreenCanvas = document.createElement('canvas')
-  }
-  offscreenCanvas.width = img.naturalWidth
-  offscreenCanvas.height = img.naturalHeight
-  offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true })
-  if (offscreenCtx) {
-    offscreenCtx.drawImage(img, 0, 0)
-    pixelCanvasReady.value = true
-  }
-}
-
-// 将字节转为两位大写十六进制
-const toHexByte = (n: number): string => n.toString(16).padStart(2, '0').toUpperCase()
-
-// 实时采样鼠标指针下的精确像素并绘制 11×11 放大镜网格
-const updateColorSampler = (clientX: number, clientY: number): void => {
-  if (!pixelCanvasReady.value || !offscreenCtx || !offscreenCanvas) return
-
-  const { scaleX, scaleY } = getScale()
-  const px = Math.min(offscreenCanvas.width - 1, Math.max(0, Math.round(clientX * scaleX)))
-  const py = Math.min(offscreenCanvas.height - 1, Math.max(0, Math.round(clientY * scaleY)))
-
-  const data = offscreenCtx.getImageData(px, py, 1, 1).data
-  const [r, g, b] = [data[0], data[1], data[2]]
-  hoveredHex.value = `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`
-  hoveredRgb.value = `rgb(${r}, ${g}, ${b})`
-
-  // 绘制 11×11 局部像素放大镜
+// 将后端返回的真实 11×11 RGB 像素块绘制到放大镜画布
+const renderMagnifierPatch = (patch: SamplePatchPayload): void => {
   const magCanvas = magnifierCanvasRef.value
   if (!magCanvas) return
-  const magCtx = magCanvas.getContext('2d')
-  if (!magCtx) return
+  const ctx = magCanvas.getContext('2d')
+  if (!ctx) return
 
-  const sampleSize = 11
-  const half = Math.floor(sampleSize / 2)
-  const cellSize = magCanvas.width / sampleSize
+  const gridSize = patch.size
+  const cellW = magCanvas.width / gridSize
+  const cellH = magCanvas.height / gridSize
+  const pixels = patch.pixels
 
-  magCtx.imageSmoothingEnabled = false
-  magCtx.fillStyle = '#090b10'
-  magCtx.fillRect(0, 0, magCanvas.width, magCanvas.height)
-  magCtx.drawImage(
-    offscreenCanvas,
-    px - half,
-    py - half,
-    sampleSize,
-    sampleSize,
-    0,
-    0,
-    magCanvas.width,
-    magCanvas.height
-  )
-
-  // 绘制细微像素网格线与中心取色准星
-  magCtx.strokeStyle = 'rgba(255, 255, 255, 0.14)'
-  magCtx.lineWidth = 1
-  for (let i = 1; i < sampleSize; i++) {
-    const pos = Math.round(i * cellSize) + 0.5
-    magCtx.beginPath()
-    magCtx.moveTo(pos, 0)
-    magCtx.lineTo(pos, magCanvas.height)
-    magCtx.stroke()
-    magCtx.beginPath()
-    magCtx.moveTo(0, pos)
-    magCtx.lineTo(magCanvas.width, pos)
-    magCtx.stroke()
+  for (let row = 0; row < gridSize; row++) {
+    for (let col = 0; col < gridSize; col++) {
+      const idx = (row * gridSize + col) * 3
+      const r = pixels[idx] ?? 0
+      const g = pixels[idx + 1] ?? 0
+      const b = pixels[idx + 2] ?? 0
+      ctx.fillStyle = `rgb(${r}, ${g}, ${b})`
+      ctx.fillRect(
+        Math.floor(col * cellW),
+        Math.floor(row * cellH),
+        Math.ceil(cellW),
+        Math.ceil(cellH)
+      )
+    }
   }
 
-  // 高亮中心像素格
-  const centerPos = half * cellSize
-  magCtx.strokeStyle = '#38bdf8'
-  magCtx.lineWidth = 2
-  magCtx.strokeRect(centerPos, centerPos, cellSize, cellSize)
+  // 绘制细微像素网格线
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)'
+  ctx.lineWidth = 1
+  for (let i = 1; i < gridSize; i++) {
+    const px = Math.round(i * cellW) + 0.5
+    const py = Math.round(i * cellH) + 0.5
+    ctx.beginPath()
+    ctx.moveTo(px, 0)
+    ctx.lineTo(px, magCanvas.height)
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.moveTo(0, py)
+    ctx.lineTo(magCanvas.width, py)
+    ctx.stroke()
+  }
+
+  // 高亮中心目标像素框
+  const center = Math.floor(gridSize / 2)
+  ctx.strokeStyle = '#38bdf8'
+  ctx.lineWidth = 2
+  ctx.strokeRect(center * cellW, center * cellH, cellW, cellH)
 }
 
-// 重置框选状态
+// 节流请求 Rust 后端直接采样真实物理像素（零跨域限制、微秒级响应）
+const requestColorSample = async (clientX: number, clientY: number): Promise<void> => {
+  if (captureWidth.value <= 0 || captureHeight.value <= 0) return
+
+  if (samplingInFlight) {
+    pendingSamplePoint = { x: clientX, y: clientY }
+    return
+  }
+
+  samplingInFlight = true
+  try {
+    const { x, y } = toPhysicalPoint(clientX, clientY)
+    const patch = await invoke<SamplePatchPayload>('sample_screen_patch', {
+      x,
+      y,
+      radius: 5,
+    })
+    hoveredHex.value = patch.hex
+    hoveredRgb.value = patch.rgb
+    renderMagnifierPatch(patch)
+  } catch {
+    // 窗口已收起或画面释放时静默忽略
+  } finally {
+    samplingInFlight = false
+    if (pendingSamplePoint && !isSelecting.value && pointerVisible.value) {
+      const next = pendingSamplePoint
+      pendingSamplePoint = null
+      requestColorSample(next.x, next.y)
+    } else {
+      pendingSamplePoint = null
+    }
+  }
+}
+
 const resetSelection = (): void => {
   isSelecting.value = false
   startX.value = 0
@@ -176,14 +195,13 @@ const resetSelection = (): void => {
   currentY.value = 0
 }
 
-// 取消本次框选并隐藏遮罩
 const handleCancel = async (): Promise<void> => {
   resetSelection()
   pointerVisible.value = false
+  pendingSamplePoint = null
   await invoke('cancel_capture')
 }
 
-// 鼠标左键按下开始拉框
 const handleMouseDown = (event: MouseEvent): void => {
   if (event.button === 2) {
     event.preventDefault()
@@ -193,13 +211,13 @@ const handleMouseDown = (event: MouseEvent): void => {
   if (event.button !== 0) return
 
   isSelecting.value = true
+  pendingSamplePoint = null
   startX.value = event.clientX
   startY.value = event.clientY
   currentX.value = event.clientX
   currentY.value = event.clientY
 }
 
-// 鼠标移动：拉框时更新选区，未拉框时实时驱动放大镜吸色器
 const handleMouseMove = (event: MouseEvent): void => {
   pointerVisible.value = true
   pointerX.value = event.clientX
@@ -209,11 +227,10 @@ const handleMouseMove = (event: MouseEvent): void => {
     currentX.value = event.clientX
     currentY.value = event.clientY
   } else {
-    updateColorSampler(event.clientX, event.clientY)
+    requestColorSample(event.clientX, event.clientY)
   }
 }
 
-// 松开左键触发后端离线识别并自动写入剪贴板（按住 Shift 松手可临时强制合并段落换行）
 const handleMouseUp = async (event: MouseEvent): Promise<void> => {
   if (!isSelecting.value || event.button !== 0) return
   currentX.value = event.clientX
@@ -244,12 +261,19 @@ const handleKeydown = async (event: KeyboardEvent): Promise<void> => {
     return
   }
 
-  if (!isSelecting.value && pixelCanvasReady.value && event.code === 'KeyC') {
+  if (!isSelecting.value && event.code === 'KeyC') {
     event.preventDefault()
-    const colorText = event.shiftKey ? hoveredRgb.value : hoveredHex.value
-    const hexPreview = hoveredHex.value
-    pointerVisible.value = false
     try {
+      // 实时向后端确认鼠标当前精确色值，确保 100% 准确
+      const { x, y } = toPhysicalPoint(pointerX.value, pointerY.value)
+      const patch = await invoke<SamplePatchPayload>('sample_screen_patch', {
+        x,
+        y,
+        radius: 1,
+      })
+      const colorText = event.shiftKey ? patch.rgb : patch.hex
+      const hexPreview = patch.hex
+      pointerVisible.value = false
       await invoke('copy_color_hex', { colorText, hexPreview })
     } catch (error) {
       console.error('复制色值失败:', error)
@@ -262,8 +286,10 @@ onMounted(async () => {
   unlistenCapture = await listen<CaptureReadyPayload>('capture-ready', (event) => {
     const payload = event.payload
     resetSelection()
-    pixelCanvasReady.value = false
     pointerVisible.value = false
+    hoveredHex.value = ''
+    hoveredRgb.value = ''
+    pendingSamplePoint = null
     captureWidth.value = payload.width
     captureHeight.value = payload.height
     bgImageUrl.value = `${convertFileSrc(payload.imagePath)}?t=${payload.timestamp}`
@@ -289,13 +315,11 @@ onBeforeUnmount(() => {
   >
     <!-- 定格的屏幕原始背景图 -->
     <img
-      ref="bgImgRef"
       v-if="bgImageUrl"
       :src="bgImageUrl"
       alt="屏幕定格画面"
       draggable="false"
       class="absolute inset-0 w-full h-full object-fill pointer-events-none"
-      @load="handleImageLoaded"
     />
 
     <!-- 未开始拖拽时的全局柔和暗色遮罩 -->
@@ -325,7 +349,7 @@ onBeforeUnmount(() => {
 
     <!-- 鼠标跟随式像素放大镜与实时吸色器（未拉框时显示） -->
     <div
-      v-if="!isSelecting && pointerVisible && pixelCanvasReady"
+      v-if="!isSelecting && pointerVisible"
       class="fixed z-20 w-36 rounded-xl bg-zinc-900/95 border border-white/15 shadow-2xl overflow-hidden pointer-events-none"
       :style="magnifierStyle"
     >
@@ -339,9 +363,9 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-1.5">
           <span
             class="inline-block w-3.5 h-3.5 rounded border border-white/25 shrink-0"
-            :style="{ backgroundColor: hoveredHex }"
+            :style="{ backgroundColor: hoveredHex || 'transparent' }"
           />
-          <span class="text-11px font-mono font-semibold text-zinc-100">{{ hoveredHex }}</span>
+          <span class="text-11px font-mono font-semibold text-zinc-100">{{ hoveredHex || '-' }}</span>
         </div>
         <div class="text-10px text-zinc-400">
           按 <span class="text-sky-300 font-mono">C</span> 复制色值 · <span class="text-sky-300 font-mono">Shift+C</span> RGB

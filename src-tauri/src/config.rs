@@ -15,6 +15,18 @@ fn default_vlm_model() -> String {
     "qwen-vl-ocr-latest".to_string()
 }
 
+fn default_toast_theme() -> String {
+    "dark-glass".to_string()
+}
+
+fn default_toast_bg_overlay() -> u8 {
+    48
+}
+
+fn default_toast_text_mode() -> String {
+    "light".to_string()
+}
+
 /// FlashV 持久化偏好配置模型（落盘于 data/config.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +58,18 @@ pub struct AppConfig {
     pub toast_position: String,
     /// 提示浮窗停留时长（毫秒，范围 1500 ~ 6000）
     pub toast_duration_ms: u32,
+    /// 提示浮窗主题："dark-glass" | "light-frost" | "cyber-neon" | "warm-amber" | "custom-image"
+    #[serde(default = "default_toast_theme")]
+    pub toast_theme: String,
+    /// 自定义背景图本地绝对路径（空串表示未上传）
+    #[serde(default)]
+    pub toast_bg_image: String,
+    /// 自定义背景图蒙层浓度（0 ~ 85）
+    #[serde(default = "default_toast_bg_overlay")]
+    pub toast_bg_overlay: u8,
+    /// 自定义背景图文字风格："light"（白字）| "dark"（黑字）
+    #[serde(default = "default_toast_text_mode")]
+    pub toast_text_mode: String,
 }
 
 impl Default for AppConfig {
@@ -62,6 +86,10 @@ impl Default for AppConfig {
             vlm_model: default_vlm_model(),
             toast_position: "center".to_string(),
             toast_duration_ms: 3200,
+            toast_theme: default_toast_theme(),
+            toast_bg_image: String::new(),
+            toast_bg_overlay: default_toast_bg_overlay(),
+            toast_text_mode: default_toast_text_mode(),
         }
     }
 }
@@ -94,6 +122,16 @@ impl AppConfig {
             self.toast_position = "center".to_string();
         }
         self.toast_duration_ms = self.toast_duration_ms.clamp(1500, 6000);
+        if !matches!(
+            self.toast_theme.as_str(),
+            "dark-glass" | "light-frost" | "cyber-neon" | "warm-amber" | "custom-image"
+        ) {
+            self.toast_theme = default_toast_theme();
+        }
+        self.toast_bg_overlay = self.toast_bg_overlay.min(85);
+        if !matches!(self.toast_text_mode.as_str(), "light" | "dark") {
+            self.toast_text_mode = default_toast_text_mode();
+        }
     }
 
     /// 从本地目录加载配置，文件不存在或解析失败时安全回退默认配置

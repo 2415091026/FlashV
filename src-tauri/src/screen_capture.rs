@@ -2,6 +2,22 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use serde::Serialize;
+
+/// 鼠标局部像素采样结果（用于像素放大镜与吸色器，彻底规避前端 Canvas 跨域限制）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SamplePatch {
+    /// 中心像素十六进制色值（如 "#38BDF8"）
+    pub hex: String,
+    /// 中心像素 RGB 色值（如 "rgb(56, 189, 248)"）
+    pub rgb: String,
+    /// 采样网格边长（2 * radius + 1）
+    pub size: u32,
+    /// 网格 RGB 像素字节序列（长度 = size * size * 3）
+    pub pixels: Vec<u8>,
+}
+
 /// 定格截取后的虚拟桌面原始像素数据（BGRA32 自顶向下排列）
 #[derive(Clone)]
 pub struct CapturedScreen {
@@ -82,6 +98,47 @@ impl CapturedScreen {
         }
 
         Ok((crop_w, crop_h, cropped))
+    }
+
+    /// 直接从内存 BGRA 画面采样以 (x, y) 为中心的 (2*radius+1)×(2*radius+1) 局部 RGB 像素与色值
+    pub fn sample_patch(&self, x: u32, y: u32, radius: u32) -> Result<SamplePatch, String> {
+        if self.width == 0 || self.height == 0 {
+            return Err("屏幕截图缓冲区为空".to_string());
+        }
+
+        let cx = x.min(self.width - 1) as i64;
+        let cy = y.min(self.height - 1) as i64;
+        let r_i64 = radius as i64;
+        let size = radius * 2 + 1;
+        let stride = (self.width as usize) * 4;
+
+        let center_offset = (cy as usize) * stride + (cx as usize) * 4;
+        let center_b = self.bgra[center_offset];
+        let center_g = self.bgra[center_offset + 1];
+        let center_r = self.bgra[center_offset + 2];
+
+        let mut pixels = Vec::with_capacity((size * size * 3) as usize);
+        for dy in -r_i64..=r_i64 {
+            let py = cy + dy;
+            for dx in -r_i64..=r_i64 {
+                let px = cx + dx;
+                if px < 0 || py < 0 || px >= self.width as i64 || py >= self.height as i64 {
+                    pixels.extend_from_slice(&[9, 11, 16]);
+                } else {
+                    let off = (py as usize) * stride + (px as usize) * 4;
+                    pixels.push(self.bgra[off + 2]); // R
+                    pixels.push(self.bgra[off + 1]); // G
+                    pixels.push(self.bgra[off]);     // B
+                }
+            }
+        }
+
+        Ok(SamplePatch {
+            hex: format!("#{center_r:02X}{center_g:02X}{center_b:02X}"),
+            rgb: format!("rgb({center_r}, {center_g}, {center_b})"),
+            size,
+            pixels,
+        })
     }
 }
 
@@ -199,4 +256,33 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
 #[cfg(not(windows))]
 pub fn capture_virtual_screen() -> Result<CapturedScreen, String> {
     Err("当前平台暂不支持原生屏幕定格截取".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sample_patch_exact_color() {
+        // 构造 4x4 图像，在 (2, 1) 放置天蓝色 #38BDF8 (BGRA: F8, BD, 38, FF)
+        let mut bgra = vec![0u8; 4 * 4 * 4];
+        let off = (1 * 4 + 2) * 4;
+        bgra[off] = 0xF8;
+        bgra[off + 1] = 0xBD;
+        bgra[off + 2] = 0x38;
+        bgra[off + 3] = 0xFF;
+
+        let screen = CapturedScreen {
+            origin_x: 0,
+            origin_y: 0,
+            width: 4,
+            height: 4,
+            bgra,
+        };
+        let patch = screen.sample_patch(2, 1, 1).expect("采样应成功");
+        assert_eq!(patch.hex, "#38BDF8");
+        assert_eq!(patch.rgb, "rgb(56, 189, 248)");
+        assert_eq!(patch.size, 3);
+        assert_eq!(patch.pixels.len(), 3 * 3 * 3);
+    }
 }
